@@ -2,17 +2,17 @@
 __pycache__/
 *.pyc
 
-# Stockfish (103 MB, GitHub sınırını aşıyor) — README'ye bak
+# Stockfish (103 MB, over GitHub's file limit) — see README
 engine/*.exe
 
-# Kişisel / makineye özel dosyalar
-kalibrasyon.npz
-bolge.json
-asistan.log
-tahta_bulunamadi.png
-oyunlar/*.pgn
-!oyunlar/ornek-opera-oyunu.pgn
+# Personal / machine-specific files
+calibration.npz
+region.json
+assistant.log
+board_not_found.png
+games/*.pgn
+!games/sample-opera-game.pgn
 
-# Web uygulaması
-analiz/node_modules/
-analiz/dist/
+# Web app
+review/node_modules/
+review/dist/
