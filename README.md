@@ -46,3 +46,7 @@ games/                 saved games (your own games are git-ignored)
 - Stockfish and stockfish.js: GPLv3
 - Piece images: lichess "cburnett" set, CC BY-SA 3.0
 - Opening data: [lichess-org/chess-openings](https://github.com/lichess-org/chess-openings), CC0
+
+---
+
+Made with AI assistance.
