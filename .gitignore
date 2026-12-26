@@ -8,8 +8,10 @@ engine/*.exe
 # Personal / machine-specific files
 calibration.npz
 region.json
+engine_path.txt
 assistant.log
 board_not_found.png
+tests/screens/
 games/*.pgn
 !games/sample-opera-game.pgn
 

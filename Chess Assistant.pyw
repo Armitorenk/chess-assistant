@@ -1,14 +1,4 @@
-"""
-Chess Assistant — windowed, fully automatic (for training against bots).
-Double-click to open; no console window, no questions:
-  • finds the board on screen by itself,
-  • works out your colour and learns the pieces from the starting position,
-  • tracks both sides' moves,
-  • shows the best move when it is your turn (can be hidden),
-  • rates every move you play (Best … Blunder),
-  • can play the best move for you (auto-play, only on bot / analysis pages),
-  • saves games to the games/ folder (review them with My Games).
-"""
+import math
 import os
 import sys
 import queue
@@ -17,14 +7,16 @@ import time
 import traceback
 import subprocess
 import tkinter as tk
+from tkinter import filedialog, messagebox
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 os.chdir(BASE)
 
-import chess  # noqa: E402
-import tracker as core  # noqa: E402
-import vision as A  # noqa: E402
+import chess
+import chess.engine
+import tracker as core
+import vision as A
 
 LOG = os.path.join(BASE, "assistant.log")
 
@@ -37,7 +29,7 @@ LIGHT = "#EBECD0"
 DARK = "#779556"
 GLYPH = {"K": "♔", "Q": "♕", "R": "♖", "B": "♗", "N": "♘", "P": "♙",
          "k": "♚", "q": "♛", "r": "♜", "b": "♝", "n": "♞", "p": "♟"}
-QUALITY = {  # rating -> (symbol, colour); same colours as Game Review
+QUALITY = {
     "Great": ("!", "#749BBF"), "Best": ("★", "#81B64C"), "Excellent": ("✓", "#81B64C"),
     "Good": ("✓", "#95B776"), "Forced": ("→", "#96AF8B"), "Inaccuracy": ("?!", "#F7C631"),
     "Mistake": ("?", "#FFA459"), "Blunder": ("??", "#FA412D")}
@@ -69,7 +61,8 @@ class App:
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        self.status = tk.Label(root, text="Starting…", bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w")
+        self.status = tk.Label(root, text="Starting…", bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                               justify="left", wraplength=self.CELL * 8 + 240)
         self.status.pack(fill="x", padx=10, pady=(8, 4))
 
         mid = tk.Frame(root, bg=BG)
@@ -115,6 +108,9 @@ class App:
         self.b_myturn = tk.Button(btns, text="My turn", command=self.my_turn, bg=GREEN, fg="white",
                                   relief="flat", font=("Segoe UI", 9, "bold"), padx=8)
 
+        self.b_engine = tk.Button(btns, text="Choose Stockfish", command=self.choose_engine, bg="#FA412D",
+                                  fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=8)
+
         tog = tk.Frame(root, bg=BG)
         tog.pack(fill="x", padx=10, pady=(0, 4))
         self.show_best = tk.BooleanVar(value=True)
@@ -138,7 +134,7 @@ class App:
 
         self.draw_board()
         if not os.path.exists(A.ENGINE_PATH):
-            self.status.config(text="Stockfish not found: engine/stockfish.exe", fg="#FF7769")
+            self.b_engine.pack(side="left", padx=(0, 6))
         self.thread = threading.Thread(target=self.worker, daemon=True)
         self.thread.start()
         self.root.after(100, self.poll)
@@ -154,7 +150,6 @@ class App:
                        activebackground=BG, activeforeground=FG,
                        font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 12))
 
-    # ------------------------------------------------ background loop
     def worker(self):
         while self.running:
             try:
@@ -162,6 +157,7 @@ class App:
                     self.q.put(e)
             except Exception as ex:
                 log(traceback.format_exc())
+                self.tracker.last_status = None
                 self.q.put(("status", f"Error: {ex} (details: assistant.log)"))
                 time.sleep(1.5)
             time.sleep(0.2)
@@ -171,7 +167,11 @@ class App:
         self.tracker.exclude_rect = (r.winfo_rootx() - 10, r.winfo_rooty() - 40, r.winfo_width() + 20, r.winfo_height() + 50)
         try:
             while True:
-                self.handle(self.q.get_nowait())
+                event = self.q.get_nowait()
+                try:
+                    self.handle(event)
+                except Exception:
+                    log(traceback.format_exc())
         except queue.Empty:
             pass
         if self.running:
@@ -187,8 +187,11 @@ class App:
                 self.clear_suggestion()
             self.draw_board()
         elif kind == "suggestion":
-            self.sugg = dict(e[1], fen=self.fen)
-            self.refresh_suggestion()
+            self.sugg = dict(e[1])
+            if self.sugg["fen"] == self.fen:
+                self.refresh_suggestion()
+            else:
+                self.clear_suggestion()
         elif kind == "quality":
             self.quality = q = e[1]
             sym, color = QUALITY[q["rating"]]
@@ -210,7 +213,9 @@ class App:
             self.draw_board()
             self.log.config(text=f"New game — you are {e[1]}.")
         elif kind == "saved":
-            self.log.config(text=f"Game saved → review it in My Games.")
+            self.log.config(text="Game saved → review it in My Games.")
+        elif kind == "notice":
+            self.log.config(text=e[1])
         elif kind == "turn_unknown":
             if e[1]:
                 self.b_myturn.pack(side="left", padx=(0, 6))
@@ -220,7 +225,6 @@ class App:
             self.clear_suggestion()
 
     def refresh_suggestion(self):
-        """Fills the panel from the current suggestion; hides everything that gives the move away."""
         s = self.sugg
         if s:
             show = self.show_best.get()
@@ -240,9 +244,7 @@ class App:
             w.config(text="")
         self.bar.delete("all")
 
-    # ------------------------------------------------ drawing
     def draw_bar(self, white_cp):
-        import math
         w = 50 + 50 * (2 / (1 + math.exp(-0.00368208 * max(-1000, min(1000, white_cp)))) - 1)
         me_white = self.white_bottom
         frac = (w if me_white else 100 - w) / 100
@@ -286,11 +288,10 @@ class App:
                           arrow="last", arrowshape=(12, 14, 6), capstyle="round")
 
     def draw_quality(self, board):
-        """Outlines your last move in its quality colour, with a badge on the piece."""
         m = chess.Move.from_uci(self.quality["uci"])
         piece = board.piece_at(m.to_square)
         if not piece or piece.color != (chess.WHITE if self.white_bottom else chess.BLACK):
-            return                                     # the piece has been captured
+            return
         c, C = self.canvas, self.CELL
         sym, color = QUALITY[self.quality["rating"]]
         for sq in (m.from_square, m.to_square):
@@ -299,7 +300,6 @@ class App:
         c.create_oval(x + C - 15, y, x + C, y + 15, fill=color, outline="white")
         c.create_text(x + C - 7, y + 7, text=sym, fill="white", font=("Segoe UI", 7, "bold"))
 
-    # ------------------------------------------------ buttons
     def toggle_pause(self):
         self.tracker.paused = not self.tracker.paused
         self.b_pause.config(text="▶ Resume" if self.tracker.paused else "⏸ Pause")
@@ -310,11 +310,36 @@ class App:
         self.clear_suggestion()
         self.draw_board()
 
+    def choose_engine(self):
+        path = filedialog.askopenfilename(parent=self.root, title="Choose the Stockfish engine",
+                                          filetypes=[("Program", "*.exe"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            engine = chess.engine.SimpleEngine.popen_uci(path, creationflags=subprocess.CREATE_NO_WINDOW)
+            engine.quit()
+            A.set_engine_path(path)
+        except Exception as ex:
+            log(traceback.format_exc())
+            messagebox.showerror("Chess Assistant", f"This file could not be used as a chess engine.\n{ex}",
+                                 parent=self.root)
+            return
+        self.b_engine.pack_forget()
+
     def manual_select(self):
-        """Freezes the screen; the user drags a square around the board."""
+        self.was_paused = self.tracker.paused
         self.tracker.paused = True
         self.root.withdraw()
-        self.root.after(250, self._open_selector)
+        self.root.after(250, self._try_open_selector)
+
+    def _try_open_selector(self):
+        try:
+            self._open_selector()
+        except Exception:
+            log(traceback.format_exc())
+            self.root.deiconify()
+            self.tracker.paused = self.was_paused
+            self.log.config(text="Couldn't open the board picker (details: assistant.log)")
 
     def _open_selector(self):
         from PIL import Image, ImageTk, ImageEnhance
@@ -358,13 +383,18 @@ class App:
             box = st.get("box")
             close()
             if box and box[2] >= 80:
-                reg = self.tracker.set_manual_region([box[0] + off[0], box[1] + off[1], box[2], box[2]])
+                try:
+                    reg = self.tracker.set_manual_region([box[0] + off[0], box[1] + off[1], box[2], box[2]], img, off)
+                except Exception:
+                    log(traceback.format_exc())
+                    self.log.config(text="Couldn't use that area (details: assistant.log)")
+                    return
                 self.log.config(text=f"Board picked ({reg[2]}x{reg[2]} px). Start a new game and I'll learn the pieces.")
 
         def close(e=None):
             top.destroy()
             self.root.deiconify()
-            self.tracker.paused = False
+            self.tracker.paused = self.was_paused
 
         cv.bind("<ButtonPress-1>", press)
         cv.bind("<B1-Motion>", drag)
@@ -384,7 +414,7 @@ class App:
 
     def on_close(self):
         self.running = False
-        self.thread.join(timeout=6)      # let the engine finish if it is thinking
+        self.thread.join(timeout=6)
         try:
             self.tracker.close()
         except Exception:
@@ -393,11 +423,14 @@ class App:
 
 
 if __name__ == "__main__":
+    import ctypes
     try:
-        import ctypes
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # use real pixel coordinates
-    except Exception:
-        pass
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            pass
     root = tk.Tk()
     App(root)
     root.mainloop()

@@ -1,0 +1,5 @@
+opencv-python
+numpy
+mss>=9,<11
+chess>=1.10
+Pillow
