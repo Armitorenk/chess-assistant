@@ -4,7 +4,8 @@ Automatic tracking core (UI-independent, testable).
 - Finds the board on screen by itself (looks for an 8x8 checker pattern).
 - On seeing the starting position it works out your colour/orientation and calibrates the pieces.
 - Tracks both sides' moves by matching them against legal moves.
-- Asks Stockfish when it is your turn.
+- Asks Stockfish when it is your turn, and rates the move you then play.
+- Optionally plays the best move itself (auto-play, bots only).
 - When a new game starts, saves the previous one to the games/ folder.
 """
 import os
@@ -16,8 +17,11 @@ import mss
 import chess
 import chess.engine
 
+import autoplay
 import vision as A
 
+AUTOPLAY_TRIES = 3     # give up on a move after this many unanswered attempts
+AUTOPLAY_RETRY = 2.5   # seconds between attempts
 OCC_THR = 0.06  # a square counts as occupied if more than this share of it is "piece" pixels
 
 
@@ -153,7 +157,8 @@ class Tracker:
     """
     Each step() reads the screen once and returns a list of events for the UI:
       ("status", text) · ("position", fen, white_bottom, last_move_uci) · ("suggestion", dict)
-      ("move", who, san) · ("saved", path) · ("turn_unknown", bool) · ("newgame", colour)
+      ("move", who, san) · ("quality", dict) · ("saved", path) · ("turn_unknown", bool)
+      ("newgame", colour)
     """
 
     def __init__(self, think=1.0, engine_factory=None):
@@ -183,6 +188,9 @@ class Tracker:
         self.force_flip = False
         self.request_research = False
         self.request_my_turn = False
+        self.analysis = None       # (fen, engine lines) of the last position analysed on your turn
+        self.autoplay = False
+        self.play_fen, self.play_tries, self.play_time = None, 0, 0.0
         self.last_status = None
         self.exclude_rect = None   # (x, y, w, h): our own window — ignored while searching
 
@@ -319,11 +327,13 @@ class Tracker:
             ev.append(("turn_unknown", False))
 
         # 4) suggestion
+        analysed = False
         if self.turn_known and self.board.turn == self.me and self.suggested != self.board.fen() \
                 and not self.board.is_game_over():
             self._status(ev, "Your turn — thinking…")
             ev.append(("suggestion", self._analyse()))
             self.suggested = self.board.fen()
+            analysed = True
             self._status(ev, "Your turn")
         elif self.turn_known and self.board.turn != self.me and not self.board.is_game_over():
             self._status(ev, "Waiting for your opponent's move…")
@@ -335,6 +345,8 @@ class Tracker:
         # 5) change tracking
         if seen == A.placement(self.board):
             self.stable_count, self.fails = 0, 0
+            if self.autoplay and not analysed:     # after thinking, `seen` is stale: play on the next step
+                self._autoplay(ev)
             return ev
         if seen == self.stable:
             self.stable_count += 1
@@ -357,6 +369,8 @@ class Tracker:
             for mv in moves:
                 who = "You" if self.board.turn == self.me else "Opponent"
                 san = self.board.san(mv)
+                if who == "You":
+                    ev.append(("quality", self._judge(mv)))
                 self.board.push(mv)
                 ev.append(("move", who, san))
             self.fails = 0
@@ -373,11 +387,67 @@ class Tracker:
                 ev.append(("turn_unknown", True))
         return ev
 
-    def _analyse(self):
-        if self.engine is None:
-            self.engine = self.engine_factory()
+    def set_autoplay(self, on):
+        self.play_fen = None       # forget earlier failed attempts
+        self.last_status = None
+        self.autoplay = on
+
+    def _autoplay(self, ev):
+        """Plays the suggested move; retries a few times if the board does not react."""
+        fen = self.board.fen()
+        if not self.turn_known or self.board.turn != self.me or self.suggested != fen \
+                or self.board.is_game_over():
+            return
+        if self.play_fen != fen:
+            self.play_fen, self.play_tries, self.play_time = fen, 0, 0.0
+        if self.play_tries >= AUTOPLAY_TRIES:
+            self._status(ev, "Auto-play: the board didn't react — start the game, then tick it again")
+            return
+        if time.time() - self.play_time < AUTOPLAY_RETRY:
+            return
+        problem = autoplay.play(self.region, self.white_bottom, self.analysis[1][0]["pv"][0])
+        if problem:
+            self._status(ev, problem)
+            return
+        self.play_tries += 1
+        self.play_time = time.time()
+
+    def _lines(self, think):
+        """Top 3 engine lines of the current position (reused if it was already analysed)."""
+        fen = self.board.fen()
+        if self.analysis is None or self.analysis[0] != fen:
+            if self.engine is None:
+                self.engine = self.engine_factory()
+            self.analysis = (fen, self.engine.analyse(self.board, chess.engine.Limit(time=think), multipv=3))
+        return self.analysis[1]
+
+    def _judge(self, mv):
+        """Rates your move `mv`; call it before the move is pushed."""
         b = self.board
-        infos = self.engine.analyse(b, chess.engine.Limit(time=self.think), multipv=3)
+        think = min(self.think, 0.6)       # keep it short so a quick reply is not missed
+        lines = self._lines(think)
+        best = lines[0]["pv"][0]
+        played = next((i for i in lines if i["pv"][0] == mv), None)
+        if played is None:
+            played = self.engine.analyse(b, chess.engine.Limit(time=think), root_moves=[mv])
+        before = A.win_percent(lines[0]["score"], self.me)
+        after = A.win_percent(played["score"], self.me)
+        second = A.win_percent(lines[1]["score"], self.me) if len(lines) > 1 else None
+        san = b.san(mv)
+        return {
+            "rating": A.rate_move(before, after, mv == best or san.endswith("#"), second, b.legal_moves.count()),
+            "san": san,
+            "uci": mv.uci(),
+            "loss": max(0.0, before - after),
+            "best_san": b.san(best),
+            "best_from": chess.square_name(best.from_square),
+            "best_to": chess.square_name(best.to_square),
+            "is_best": mv == best,
+        }
+
+    def _analyse(self):
+        b = self.board
+        infos = self._lines(self.think)
         best = infos[0]
         mv = best["pv"][0]
         why = A.explain(b, mv)

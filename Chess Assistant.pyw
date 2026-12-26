@@ -4,7 +4,9 @@ Double-click to open; no console window, no questions:
   • finds the board on screen by itself,
   • works out your colour and learns the pieces from the starting position,
   • tracks both sides' moves,
-  • shows the best move when it is your turn,
+  • shows the best move when it is your turn (can be hidden),
+  • rates every move you play (Best … Blunder),
+  • can play the best move for you (auto-play, only on bot / analysis pages),
   • saves games to the games/ folder (review them with My Games).
 """
 import os
@@ -35,6 +37,10 @@ LIGHT = "#EBECD0"
 DARK = "#779556"
 GLYPH = {"K": "♔", "Q": "♕", "R": "♖", "B": "♗", "N": "♘", "P": "♙",
          "k": "♚", "q": "♛", "r": "♜", "b": "♝", "n": "♞", "p": "♟"}
+QUALITY = {  # rating -> (symbol, colour); same colours as Game Review
+    "Great": ("!", "#749BBF"), "Best": ("★", "#81B64C"), "Excellent": ("✓", "#81B64C"),
+    "Good": ("✓", "#95B776"), "Forced": ("→", "#96AF8B"), "Inaccuracy": ("?!", "#F7C631"),
+    "Mistake": ("?", "#FFA459"), "Blunder": ("??", "#FA412D")}
 
 
 def log(msg):
@@ -54,6 +60,7 @@ class App:
         self.white_bottom = True
         self.last_uci = None
         self.sugg = None
+        self.quality = None
         self.moves = []
 
         root.title("Chess Assistant")
@@ -89,6 +96,12 @@ class App:
         self.alts = tk.Label(right, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 8), justify="left")
         self.alts.pack(anchor="w", padx=10, pady=(2, 0))
 
+        self.q_title = tk.Label(root, text="Your moves will be rated here", bg=PANEL, fg=MUTED,
+                                font=("Segoe UI", 13, "bold"), anchor="w", padx=10)
+        self.q_title.pack(fill="x", padx=10, pady=(8, 0))
+        self.q_sub = tk.Label(root, text="", bg=PANEL, fg=FG, font=("Segoe UI", 9), anchor="w", padx=10)
+        self.q_sub.pack(fill="x", padx=10)
+
         self.log = tk.Label(root, text="", bg=BG, fg=FG, font=("Consolas", 9), anchor="w", justify="left")
         self.log.pack(fill="x", padx=10, pady=(6, 0))
 
@@ -101,6 +114,14 @@ class App:
         self._btn(btns, "📊 My Games", self.open_review)
         self.b_myturn = tk.Button(btns, text="My turn", command=self.my_turn, bg=GREEN, fg="white",
                                   relief="flat", font=("Segoe UI", 9, "bold"), padx=8)
+
+        tog = tk.Frame(root, bg=BG)
+        tog.pack(fill="x", padx=10, pady=(0, 4))
+        self.show_best = tk.BooleanVar(value=True)
+        self.auto = tk.BooleanVar(value=False)
+        self._check(tog, "Show best move", self.show_best, self.refresh_suggestion)
+        self._check(tog, "Auto-play (bots only)", self.auto,
+                    lambda: self.tracker.set_autoplay(self.auto.get()))
 
         opt = tk.Frame(root, bg=BG)
         opt.pack(fill="x", padx=10, pady=(0, 8))
@@ -127,6 +148,11 @@ class App:
                       activeforeground=FG, relief="flat", font=("Segoe UI", 9), padx=8)
         b.pack(side="left", padx=(0, 6))
         return b
+
+    def _check(self, parent, text, var, cmd):
+        tk.Checkbutton(parent, text=text, variable=var, command=cmd, bg=BG, fg=FG, selectcolor=PANEL,
+                       activebackground=BG, activeforeground=FG,
+                       font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 12))
 
     # ------------------------------------------------ background loop
     def worker(self):
@@ -162,21 +188,26 @@ class App:
             self.draw_board()
         elif kind == "suggestion":
             self.sugg = dict(e[1], fen=self.fen)
-            s = self.sugg
-            self.best.config(text=s["san"])
-            self.best_sub.config(text=f"{s['piece']}  {s['from']} → {s['to']}")
-            self.eval.config(text=s["eval"])
-            self.note.config(text=s["note"])
-            self.line.config(text="Line: " + s["line"])
-            self.alts.config(text="\n".join(f"Alternative: {a}  {v}" for a, v in s["alts"]))
-            self.draw_bar(s["white_cp"])
-            self.draw_board()
+            self.refresh_suggestion()
+        elif kind == "quality":
+            self.quality = q = e[1]
+            sym, color = QUALITY[q["rating"]]
+            self.q_title.config(text=f"{sym}  {q['san']} — {q['rating']}", fg=color)
+            if q["is_best"]:
+                self.q_sub.config(text="That was the best move.")
+            else:
+                self.q_sub.config(text=f"Best was {q['best_san']} ({q['best_from']} → {q['best_to']})"
+                                       f"  ·  win chance −{q['loss']:.0f}%")
         elif kind == "move":
             self.moves.append(f"{e[1]}: {e[2]}")
             self.log.config(text="   ".join(self.moves[-4:]))
         elif kind == "newgame":
             self.moves = []
+            self.quality = None
+            self.q_title.config(text="Your moves will be rated here", fg=MUTED)
+            self.q_sub.config(text="")
             self.clear_suggestion()
+            self.draw_board()
             self.log.config(text=f"New game — you are {e[1]}.")
         elif kind == "saved":
             self.log.config(text=f"Game saved → review it in My Games.")
@@ -187,6 +218,20 @@ class App:
                 self.b_myturn.pack_forget()
         elif kind == "region" and e[1] is None:
             self.clear_suggestion()
+
+    def refresh_suggestion(self):
+        """Fills the panel from the current suggestion; hides everything that gives the move away."""
+        s = self.sugg
+        if s:
+            show = self.show_best.get()
+            self.best.config(text=s["san"] if show else "Hidden")
+            self.best_sub.config(text=f"{s['piece']}  {s['from']} → {s['to']}" if show else "Find it yourself!")
+            self.eval.config(text=s["eval"])
+            self.note.config(text=s["note"] if show else "")
+            self.line.config(text="Line: " + s["line"] if show else "")
+            self.alts.config(text="\n".join(f"Alternative: {a}  {v}" for a, v in s["alts"]) if show else "")
+            self.draw_bar(s["white_cp"])
+        self.draw_board()
 
     def clear_suggestion(self):
         self.sugg = None
@@ -231,12 +276,28 @@ class App:
                               font=("Segoe UI Symbol", int(C * 0.62)), fill="#111")
         if not board:
             c.create_text(4 * C, 4 * C, text="Looking for board…", fill="#333", font=("Segoe UI", 11, "bold"))
-        if self.sugg and self.sugg.get("fen") == self.fen:
+        if board and self.quality:
+            self.draw_quality(board)
+        if self.show_best.get() and self.sugg and self.sugg.get("fen") == self.fen:
             m = chess.Move.from_uci(self.sugg["uci"])
             x1, y1 = self.sq_xy(m.from_square)
             x2, y2 = self.sq_xy(m.to_square)
             c.create_line(x1 + C / 2, y1 + C / 2, x2 + C / 2, y2 + C / 2, fill="#2E9E4F", width=5,
                           arrow="last", arrowshape=(12, 14, 6), capstyle="round")
+
+    def draw_quality(self, board):
+        """Outlines your last move in its quality colour, with a badge on the piece."""
+        m = chess.Move.from_uci(self.quality["uci"])
+        piece = board.piece_at(m.to_square)
+        if not piece or piece.color != (chess.WHITE if self.white_bottom else chess.BLACK):
+            return                                     # the piece has been captured
+        c, C = self.canvas, self.CELL
+        sym, color = QUALITY[self.quality["rating"]]
+        for sq in (m.from_square, m.to_square):
+            x, y = self.sq_xy(sq)
+            c.create_rectangle(x + 1, y + 1, x + C - 1, y + C - 1, outline=color, width=3)
+        c.create_oval(x + C - 15, y, x + C, y + 15, fill=color, outline="white")
+        c.create_text(x + C - 7, y + 7, text=sym, fill="white", font=("Segoe UI", 7, "bold"))
 
     # ------------------------------------------------ buttons
     def toggle_pause(self):

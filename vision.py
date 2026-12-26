@@ -3,12 +3,14 @@ Shared helpers for the Chess Assistant: screen capture, piece recognition,
 move matching, engine-output formatting and PGN saving.
 """
 import os
+import math
 import datetime
 
 import cv2
 import numpy as np
 import mss
 import chess
+import chess.engine
 import chess.pgn
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -219,6 +221,28 @@ def fmt_score(score, pov):
     else:
         verdict = "opponent is better" if cp > -2 else "you're losing"
     return f"{cp:+.2f} ({verdict})"
+
+
+def win_percent(score, pov):
+    """Winning chance (0-100) of `pov` — same Lichess formula as review/src/lib/winprob.ts."""
+    s = score.pov(pov)
+    if s.is_mate():
+        return 100.0 if s > chess.engine.Cp(0) else 0.0
+    return 100 / (1 + math.exp(-0.00368208 * max(-1000, min(1000, s.score()))))
+
+
+def rate_move(win_before, win_after, is_best, second_win=None, legal_count=2):
+    """Name of a move's quality; thresholds match review/src/lib/classify.ts."""
+    if legal_count == 1:
+        return "Forced"
+    if is_best:
+        only_move = second_win is not None and win_before - second_win >= 10
+        return "Great" if only_move and second_win < 85 and win_before >= 30 else "Best"
+    loss = win_before - win_after
+    for limit, name in ((2, "Excellent"), (5, "Good"), (10, "Inaccuracy"), (20, "Mistake")):
+        if loss < limit:
+            return name
+    return "Blunder"
 
 
 def explain(board, mv):
